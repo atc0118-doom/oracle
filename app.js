@@ -430,7 +430,9 @@ const REGION_COUNTRY_IDS = {
   'Taiwan Strait': ['158'],
   'Middle East': ['376','422','275','760','364','887'], // Israel, Lebanon, Palestine, Syria, Iran, Yemen
   'South China Sea': ['608','704','458','096'], // Philippines, Vietnam, Malaysia, Brunei
-  'Korea': ['408','410'] // North Korea, South Korea
+  'Korea': ['408','410'], // North Korea, South Korea
+  'Europe': ['250','276','056'], // France, Germany, Belgium (EU institutions)
+  'Cuba': ['192']
 };
 
 let worldAtlasCache = null;
