@@ -175,6 +175,7 @@ export default async function handler(req, res){
     const { articles, sourceError, degraded, sourceReport, isBaseline } = await loadArticles();
     const analyzed = analyzeArticles(articles);
     analyzed.isBaseline = isBaseline; // FIX: propagate baseline flag through the whole pipeline
+    if(!isBaseline) await applyNewAttackFloor(analyzed, articles);
 
     // FIX (cost): aiAssessment() used to run on every single request, even
     // though the underlying articles are only re-fetched every CACHE_TTL_MS
@@ -665,6 +666,150 @@ function analyzeArticles(articles){
 // score. Each function now also returns a `reasons` array of plain-language
 // explanations for every branch that actually fired, so the UI can show the
 // real rule that was applied instead of a generic fixed sentence.
+
+// ---------------------------------------------------------------------------
+// NEW STATE ATTACK FLOOR
+// Why: driver scores are relative, so the most-reported category sits near its
+// cap on an ordinary day. With Military capped and the other four drivers at
+// minimum the INDEX tops out around 38, so even the first day of a new
+// state-on-state attack could not reach HIGH.
+// Rule: when 3+ major outlets report, as something that HAS happened, a state
+// attacking a target inside a monitored region, the INDEX is lifted to at least
+// 55. The lift is full for 24h, then fades to zero at 72h after onset.
+// Ukraine and Middle East are excluded: fighting there is ongoing, so the rule
+// would hold the INDEX at HIGH permanently.
+// ---------------------------------------------------------------------------
+const NEW_ATTACK_FLOOR = 55;
+const NEW_ATTACK_MIN_OUTLETS = 3;
+const NEW_ATTACK_FULL_MS = 24 * 60 * 60 * 1000;
+const NEW_ATTACK_END_MS = 72 * 60 * 60 * 1000;
+// Refreshed while strikes are still being reported, so a conflict that drags on
+// does not count as "new" again until it has been quiet for 30 days.
+const NEW_ATTACK_MEMORY_SEC = 30 * 24 * 60 * 60;
+const NEW_ATTACK_TARGETS = {
+  'Cuba': 'cuba|cuban|havana|guantanamo',
+  'Taiwan Strait': 'taiwan|taiwanese|taipei|kinmen|matsu',
+  'South China Sea': 'philippines|philippine|scarborough|spratly',
+  'Korea': 'south korea|south korean|north korea|north korean|seoul|pyongyang|yeonpyeong',
+  'Europe': 'france|french|germany|german|belgium|belgian|berlin|brussels'
+};
+const MAJOR_OUTLETS = [
+  ['Reuters', /^reuters/], ['AP', /^(ap|ap news|associated press|the associated press)$/], ['AFP', /^afp/],
+  ['BBC', /^bbc/], ['CNN', /^cnn/], ['NBC News', /^nbc news/], ['ABC News', /^abc news/], ['CBS News', /^cbs news/],
+  ['CNBC', /^cnbc/], ['NPR', /^npr/], ['PBS', /^pbs/], ['Fox News', /^fox news/], ['Al Jazeera', /^al jazeera/],
+  ['The New York Times', /^(the )?new york times/], ['The Washington Post', /^(the )?washington post/],
+  ['WSJ', /^(wsj|(the )?wall street journal)/], ['Financial Times', /^(ft|(the )?financial times)/],
+  ['Bloomberg', /^bloomberg/], ['The Guardian', /^(the )?guardian$/], ['The Times', /^the times$/],
+  ['Axios', /^axios/], ['Politico', /^politico/], ['France 24', /^france ?24/], ['DW', /^(dw|deutsche welle)/],
+  ['Euronews', /^euronews/], ['Sky News', /^sky news/], ['NHK', /^nhk/], ['South China Morning Post', /^south china morning post/]
+];
+// Anything that signals "might happen", rhetoric, economics, crime or labour.
+const NOT_AN_ATTACK_RE = new RegExp('\\b(' + [
+  'warn(s|ed|ing|ings)? (against|trump|us|that|of (a |an )?(possible|potential|imminent))','threat(s|en|ens|ened|ening)?',
+  'could','may','might','would','should','if','whether','plan(s|ned|ning)?','prepar(e|es|ed|ing|ation|ations)','weigh(s|ed|ing)?',
+  'consider(s|ed|ing)?','mull(s|ed|ing)?','possible','potential','inevitable','fears?','imminent','risks?','not to','urges?','urged',
+  'deter(s|red|rence)?','simulat(e|es|ed|ing|ion|ions)','drills?','exercises?','war ?games?','hypothetical','scenarios?',
+  'den(y|ies|ied)','false','anniversary','years ago','decades ago','history','calls? for','rejects?','vote(s|d)?','bill',
+  'cyber\\w*','hack(s|ed|ers|ing)?','tariffs?','sanctions?','trade','econom(y|ic)','deal','agreement','accord','pact','tone','balance',
+  'hits? out','workers?','unions?','strikers?','terror(ist|ists|ism)?','gunm[ae]n','knife','shark','heart','drug','cartels?','boats?','tests?'
+].join('|') + ')\\b|\\?', 'i');
+const STATE_ACTOR = '(?:US|United States|American|Trump|China|Chinese|Beijing|Russian?|Moscow|North Korea(?:ns?)?|Pyongyang|South Korea(?:ns?)?|Israelis?|Israel|Iranians?|Iran|Japan|Japanese)';
+const ATTACK_NOUN = '(?:strikes?|airstrikes?|air strikes?|attacks?|invasion|military operation|offensive|bombing|bombardment)';
+
+function majorOutlet(source=''){
+  const s = String(source).trim().toLowerCase().replace(/\.com\b/,'');
+  return MAJOR_OUTLETS.find(([,re])=>re.test(s))?.[0] || null;
+}
+
+// Returns the region whose territory was attacked according to this headline, or null.
+export function detectStateAttack(title=''){
+  const t = clean(title).replace(/[‘’“”"]/g,'').replace(/\bU\.\s?S\.?(?=\W|$)/g,'US');
+  if(NOT_AN_ATTACK_RE.test(t.replace(/\bUS\b/g,'America'))) return null;
+  for(const [region, names] of Object.entries(NEW_ATTACK_TARGETS)){
+    const place = `\\b(?:${names})\\b`;
+    const caseless = names.split('|').map(n=>n.replace(/\b[a-z]/g, c=>`[${c}${c.toUpperCase()}]`)).join('|');
+    const placeCI = place.replace(names, caseless);
+    const patterns = [
+      // "US launches / carries out (precision) strike on Cuba"
+      `\\b${STATE_ACTOR}\\b.{0,30}\\b(?:launch(?:es|ed)?|conduct(?:s|ed)|carr(?:ies|ied) out|beg[iau]ns?|announces|announced)\\b.{0,25}\\b${ATTACK_NOUN} (?:on|against|in|of|targeting)\\b.{0,25}${placeCI}`,
+      // "US strikes / bombs / invades Cuba"
+      `\\b${STATE_ACTOR}(?: \\w+){0,2} (?:strikes|struck|bombs|bombed|invades|invaded|shells|shelled)\\b.{0,30}${placeCI}`,
+      // "US hit military targets in Cuba": softer verbs need a military word as well
+      `\\b${STATE_ACTOR}(?: \\w+){0,2} (?:hits?|attacks|attacked)\\b(?=.*\\b(?:military|missiles?|troops|naval|navy|drones?|airstrikes?|bases?|targets|bombs?|warplanes|jets)\\b).{0,40}${placeCI}`,
+      // aftermath: "Cuba vows response after US strikes"
+      `${placeCI}.{0,50}\\b(?:after|following)\\b.{0,15}\\b${STATE_ACTOR}(?: \\w+){0,2} ${ATTACK_NOUN}\\b`
+    ];
+    if(patterns.some(p=>new RegExp(p).test(t))) return region;
+  }
+  return null;
+}
+
+export function findNewAttacks(articles=[], now=Date.now()){
+  const byRegion = {};
+  for(const a of articles){
+    if(a.sourceType === 'baseline-placeholder') continue;
+    const outlet = majorOutlet(a.source);
+    if(!outlet) continue;
+    const region = detectStateAttack(a.title);
+    if(!region) continue;
+    const seen = new Date(a.seen || NaN).getTime();
+    const r = byRegion[region] || (byRegion[region] = { region, outlets:new Set(), onset:now });
+    r.outlets.add(outlet);
+    if(Number.isFinite(seen) && seen < r.onset) r.onset = seen;
+  }
+  return Object.values(byRegion)
+    .filter(r=>r.outlets.size >= NEW_ATTACK_MIN_OUTLETS)
+    .map(r=>({ region:r.region, outlets:[...r.outlets], onset:r.onset }));
+}
+
+export function newAttackWeight(ageMs){
+  if(!(ageMs >= 0)) return 1;
+  if(ageMs <= NEW_ATTACK_FULL_MS) return 1;
+  if(ageMs >= NEW_ATTACK_END_MS) return 0;
+  return (NEW_ATTACK_END_MS - ageMs) / (NEW_ATTACK_END_MS - NEW_ATTACK_FULL_MS);
+}
+
+// Mutates analyzed.final. Onset is remembered in Redis so the fade works across
+// instances; without Redis the lift only lasts while the headlines qualify.
+async function applyNewAttackFloor(analyzed, articles, now=Date.now()){
+  const detected = findNewAttacks(articles, now);
+  const activeNames = (analyzed.regions || []).map(r=>r.name);
+  const events = await Promise.all(Object.keys(NEW_ATTACK_TARGETS).map(async region=>{
+    const hit = detected.find(d=>d.region === region);
+    if(!hit && !activeNames.includes(region)) return null; // story has left the feed entirely
+    const key = `oracle:new_attack:${region}`;
+    if(hit){
+      // NX: never overwrite an onset that is already recorded.
+      await redisCommand(['SET', key, String(hit.onset), 'NX', 'EX', NEW_ATTACK_MEMORY_SEC]);
+      await redisCommand(['EXPIRE', key, NEW_ATTACK_MEMORY_SEC]);
+    }
+    const stored = Number(await redisCommand(['GET', key])) || null;
+    if(!hit && !stored) return null;
+    const onset = stored || hit.onset;
+    return { region, onset, outlets:hit?.outlets || [], stored:Boolean(stored), weight:newAttackWeight(now - onset) };
+  }));
+  const top = events.filter(e=>e && e.weight > 0).sort((a,b)=>b.weight-a.weight)[0];
+  if(!top) return;
+
+  const base = analyzed.final;
+  const lifted = base >= NEW_ATTACK_FLOOR ? base : Math.round(base + (NEW_ATTACK_FLOOR - base) * top.weight);
+  analyzed.final = lifted;
+  analyzed.attackLift = lifted - base;
+  analyzed.newAttack = {
+    region:top.region,
+    onset:new Date(top.onset).toISOString(),
+    outlets:top.outlets,
+    baseScore:base,
+    lift:lifted - base,
+    weight:round1(top.weight),
+    onsetStored:top.stored
+  };
+  if(lifted > base){
+    const by = top.outlets.length ? `reported by ${top.outlets.length} major outlets (${top.outlets.slice(0,4).join(', ')})` : 'reported earlier by multiple major outlets';
+    analyzed.newAttackReason = `New state attack in "${top.region}" ${by}: +${lifted - base}, lifting ${base} to ${lifted}. Full effect for 24h, then fades out by 72h.`;
+    analyzed.adjustmentReasons = [analyzed.newAttackReason, ...(analyzed.adjustmentReasons || [])];
+  }
+}
 
 export function duplicateNoiseReduction(articles=[]){
   const titles = articles.map(a=>clean(a.title || '').toLowerCase()).filter(Boolean);
@@ -1193,7 +1338,8 @@ function buildScoreBridge(analyzed){
     globalNormalization: round1(analyzed.globalNormalization),
     final: analyzed.final,
     reasons: analyzed.adjustmentReasons || [],
-    note: 'Raw weighted drivers are adjusted for duplicate noise, regional concentration, and global synchronization.'
+    newAttack: analyzed.attackLift || 0,
+    note: analyzed.newAttackReason || 'Raw weighted drivers are adjusted for duplicate noise, regional concentration, and global synchronization.'
   };
 }
 
@@ -1369,12 +1515,13 @@ function buildPayload(analyzed, articles, llm, meta={}){
     drivers: Object.fromEntries(Object.entries(analyzed.drivers).filter(([k])=>!NON_SCORING_CATEGORIES.includes(k))),
     driverEvidence: Object.fromEntries(Object.entries(analyzed.driverEvidence || {}).filter(([k])=>!NON_SCORING_CATEGORIES.includes(k))),
     // FIX (score scope): informational-only, does not feed the ORACLE INDEX.
+    newAttack: analyzed.newAttack || null,
     disasterHealth: {
       Disaster: analyzed.drivers.Disaster || 0,
       Health: analyzed.drivers.Health || 0
     },
     weights: WEIGHTS,
-    calculation: { raw: round1(analyzed.raw), stability: round1(analyzed.adjustment), duplicateNoise: round1(analyzed.duplicateReduction), globalNormalization: round1(analyzed.globalNormalization), containment: round1(analyzed.adjustment + analyzed.duplicateReduction + analyzed.globalNormalization), final: score, reasoning: buildReasoning(analyzed, topRegion), adjustmentReasons: analyzed.adjustmentReasons || [] },
+    calculation: { raw: round1(analyzed.raw), stability: round1(analyzed.adjustment), duplicateNoise: round1(analyzed.duplicateReduction), globalNormalization: round1(analyzed.globalNormalization), newAttack: analyzed.attackLift || 0, containment: round1(analyzed.adjustment + analyzed.duplicateReduction + analyzed.globalNormalization + (analyzed.attackLift || 0)), final: score, reasoning: buildReasoning(analyzed, topRegion), adjustmentReasons: analyzed.adjustmentReasons || [] },
     regions: analyzed.regions.map(r=>({ name:r.name, score:r.score, change:r.change, trend:r.trend, signals:round1(r.raw || r.count || 0), sources:r.sources || 0, articles:r.articles || 0, terms:r.terms || [], freshness:r.freshness || 0, breakdown:r.breakdown || {} })),
     inactiveRegions: (analyzed.inactiveRegions || []).map(r=>({ name:r.name, trend:'No verified activity' })),
     timeline: timeline.length ? timeline : [{time: isBaseline ? 'N/A' : 'NOW', text: isBaseline ? 'No live signals available.' : 'Monitoring active.'}],
